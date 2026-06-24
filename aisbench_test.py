@@ -2,6 +2,8 @@ import os, errno
 import argparse
 import re
 import logging
+import shutil
+import inspect
 from config import *
 from generate_dataset import *
 from save_file import get_data, save_csv, save_log
@@ -32,9 +34,69 @@ def parse_arguments():
     parser.add_argument("--length_std", type=float, default=None, help="gaussian std for variable length")
     parser.add_argument("--length_min", type=int, default=None, help="min length for uniform range or gaussian clip")
     parser.add_argument("--length_max", type=int, default=None, help="max length for uniform range or gaussian clip")
+    parser.add_argument("--save_dataset", type=str, default="", help="save generated PREFIX dataset to a jsonl file path for later reuse, e.g. /tmp/round1_prefix.jsonl")
+    parser.add_argument("--load_dataset", type=str, default="", help="reuse a saved PREFIX file (from --save_dataset): keep the same prefix but regenerate a fresh suffix, so prefix-cache hit rate ≈ repeat_rate")
     return parser.parse_args()
 
+def load_prefix_questions(prefix_file):
+    """读取已保存的前缀文件，返回其中所有 question 文本（按原顺序）"""
+    questions = []
+    with open(prefix_file, 'r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            questions.append(json.loads(line)["question"])
+    return questions
+
+def build_reused_prefix_dataset(prefix_questions, model_path, dataset_path, input_len, data_num,
+                                repeat_rate, seed, prefix_num):
+    """复用已保存的前缀，拼接全新后缀，生成定长全量数据集。
+    后缀使用与 round1 不同的种子，保证非前缀部分不同，命中率≈repeat_rate。
+    返回新生成的全量数据集路径。"""
+    base_name = os.path.basename(os.path.normpath(model_path))
+
+    # 去重保留顺序，得到唯一前缀列表
+    seen = set()
+    prefixes = []
+    for q in prefix_questions:
+        if q not in seen:
+            seen.add(q)
+            prefixes.append(q)
+    if not prefixes:
+        logging.error("加载的前缀文件为空，无法复用")
+        exit(1)
+    n_prefix = len(prefixes)
+
+    out_path = os.path.join(dataset_path,
+                            f'GSM8K-in{input_len}-num{data_num}-{base_name}-repeatRate{repeat_rate}-reuse.jsonl')
+    prefix_len = int(input_len * repeat_rate)
+
+    # repeat_rate>=1：全量即纯前缀
+    if repeat_rate >= 1:
+        dataset = [prefixes[i % n_prefix] for i in range(data_num)]
+        write_data(out_path, dataset, data_num)
+        logging.info(f"[复用前缀] 唯一前缀数={n_prefix}，repeat_rate>=1，全量=纯前缀")
+        return out_path
+
+    # 使用不同于 round1 的种子生成后缀和分隔 token，确保非前缀部分不同
+    gen_seed = seed + 1
+    uniq_token_set = generate_unique_tokens(model_path, gen_seed, 3, data_num)
+    suffix_len = int(input_len - prefix_len - 3)
+    suffix_dataset = create_dataset(model_path, suffix_len, data_num, 0)
+    if suffix_dataset is None:
+        logging.error("生成后缀数据集失败，请清空 picked_ids.txt")
+        exit(1)
+
+    dataset = []
+    for i in range(data_num):
+        dataset.append(prefixes[i % n_prefix] + uniq_token_set[i] + suffix_dataset[i])
+    write_data(out_path, dataset, data_num)
+    logging.info(f"[复用前缀] 唯一前缀数={n_prefix}，使用 gen_seed={gen_seed} 生成全新后缀，命中率应≈{repeat_rate:.0%}")
+    return out_path
+
 def symlink_force(target, link_name):
+    target = os.path.abspath(target)
     logging.info(f"make symlink: {link_name} ==> {target}")
     try:
         os.symlink(target, link_name)
@@ -45,6 +107,17 @@ def symlink_force(target, link_name):
         else:
             raise e
 
+def call_create_multi_prefix_dataset(model_path, input_len, data_num, dataset_path, prefix_flag, dp, repeat_rate, seed, prefix_num,
+                                     length_mean=None, length_std=None, length_min=None, length_max=None):
+    base_args = (model_path, input_len, data_num, dataset_path, prefix_flag, dp, repeat_rate, seed, prefix_num)
+    sig = inspect.signature(create_multi_prefix_dataset)
+    if "length_mean" in sig.parameters:
+        return create_multi_prefix_dataset(*base_args, length_mean=length_mean, length_std=length_std,
+                                           length_min=length_min, length_max=length_max)
+    if any(x is not None for x in (length_mean, length_std, length_min, length_max)):
+        raise ValueError("当前 generate_dataset.py 不支持变长参数，请同步更新 generate_dataset.py，或去掉 --length_mean 等参数")
+    return create_multi_prefix_dataset(*base_args)
+
 def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_path, prefix_num, repeat_rate, seed,
                          length_mean=None, length_std=None, length_min=None, length_max=None):
     if not os.path.exists(dataset_path):
@@ -53,8 +126,8 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
 
     base_name = os.path.basename(os.path.normpath(model_path))
     if dataset_type == "prefix_cache":
-        prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,1,dp,repeat_rate,seed,prefix_num,
-                                                                             length_mean, length_std, length_min, length_max)
+        prefix_jsonl_path, dataset_jsonl_path = call_create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,1,dp,repeat_rate,seed,prefix_num,
+                                                                                  length_mean, length_std, length_min, length_max)
         logging.info("[完成] 数据集已生成：")
         logging.info(f"  - 公共前缀：{prefix_jsonl_path}  (行数={dp*prefix_num})")
         logging.info(f"  - 数据集：  {dataset_jsonl_path} (行数={data_num})")
@@ -75,8 +148,8 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
         if not os.path.exists(dataset_jsonl_path):
             logging.warning(f"Dataset {dataset_name} is not exist. Start create dataset")
             # create_data(input_len, data_num, model_path, dataset_path)
-            prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,0,dp,0,seed,prefix_num,
-                                                                                 length_mean, length_std, length_min, length_max)
+            prefix_jsonl_path, dataset_jsonl_path = call_create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,0,dp,0,seed,prefix_num,
+                                                                                      length_mean, length_std, length_min, length_max)
             logging.info(f"Dataset {dataset_name} created.")
         else:
             logging.info(f"Dataset {dataset_name} exist.")
@@ -90,10 +163,16 @@ def generate_aisbench_command(DEFAULT_PERFORMANCE_TEST):
     return ais_bench_cmd
 
 def generate_test_dataset(src_file, dst_dir):
+    if not src_file:
+        logging.error("数据集文件路径为空，无法创建软链接")
+        exit(1)
+    src_file = os.path.abspath(src_file)
+    if not os.path.isfile(src_file):
+        logging.error(f"数据集文件不存在: {src_file}")
+        exit(1)
     dst_file = os.path.join(dst_dir, "test.jsonl")
     logging.info(f"src_file: {src_file}")
     logging.info(f"dst_file: {dst_file}")
-    # 使用软连接
     symlink_force(src_file, dst_file)
     return
 
@@ -230,6 +309,8 @@ if __name__ == '__main__':
     length_std = args.length_std
     length_min = args.length_min
     length_max = args.length_max
+    save_dataset_path = args.save_dataset
+    load_dataset_path = args.load_dataset
 
     # 变长参数校验
     if (length_mean is None) ^ (length_std is None):
@@ -265,6 +346,8 @@ if __name__ == '__main__':
     logging.info(f"length_std: {length_std}")
     logging.info(f"length_min: {length_min}")
     logging.info(f"length_max: {length_max}")
+    logging.info(f"save_dataset: {save_dataset_path}")
+    logging.info(f"load_dataset: {load_dataset_path}")
 
     # 区分流式和非流式
     if test_type == "text":
@@ -276,17 +359,6 @@ if __name__ == '__main__':
     else:
         api_test_type = "VLLMCustomAPIChatStream"
         api_test_abbr = "vllm-api-stream-chat"
-
-    if dataset_path_input == "none":
-        src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
-                                                              length_mean, length_std, length_min, length_max)
-    else:
-        # 指定数据集路径逻辑
-        if not os.path.exists(dataset_path_input):
-            logging.error(f"Dataset {dataset_path_input} is not exist.")
-            exit(0)
-        src_file_data = dataset_path_input
-        src_file_prefix = ""
 
     dst_dir = os.path.join(WORK_PATH, "ais_bench/datasets/gsm8k")
 
@@ -306,7 +378,52 @@ if __name__ == '__main__':
     # 生成 aisbench 命令
     ais_bench_cmd = generate_aisbench_command(DEFAULT_PERFORMANCE_TEST)
     logging.info(f"test start, use command: {ais_bench_cmd}")
-    
+
+    # 数据集加载或生成
+    if load_dataset_path:
+        # round3：--load_dataset 指向 round1 保存的【前缀】文件
+        # 复用相同前缀，但重新生成全新后缀，使命中率≈repeat_rate（而非100%）
+        src_file_prefix = os.path.abspath(load_dataset_path)
+        if not os.path.isfile(src_file_prefix):
+            logging.error(f"前缀文件不存在: {src_file_prefix}")
+            exit(1)
+        if length_mean is not None or length_min is not None:
+            logging.error("复用前缀（--load_dataset）当前仅支持定长，请去掉 --length_mean/--length_min 等变长参数")
+            exit(1)
+        logging.info(f"[加载] 复用前缀文件: {src_file_prefix}")
+        prefix_questions = load_prefix_questions(src_file_prefix)
+        src_file_data = build_reused_prefix_dataset(
+            prefix_questions, MODEL_PATH, DATASET_PATH,
+            input_len, data_num, repeat_rate, seed, prefix_num)
+        src_file_data = os.path.abspath(src_file_data)
+        logging.info(f"[加载] 已基于复用前缀生成全新全量数据集: {src_file_data}")
+    elif dataset_path_input == "none":
+        src_file_prefix, src_file_data = create_gsm8k_dataset(
+            dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH,
+            prefix_num, repeat_rate, seed,
+            length_mean, length_std, length_min, length_max)
+        src_file_data = os.path.abspath(src_file_data)
+        if src_file_prefix:
+            src_file_prefix = os.path.abspath(src_file_prefix)
+    else:
+        if not os.path.exists(dataset_path_input):
+            logging.error(f"Dataset {dataset_path_input} is not exist.")
+            exit(0)
+        src_file_data = os.path.abspath(dataset_path_input)
+        src_file_prefix = ""
+
+    # 保存前缀数据集（round1：仅保存前缀，供 round3 通过 --load_dataset 复用）
+    if save_dataset_path and not load_dataset_path:
+        if not src_file_prefix:
+            logging.warning("当前无前缀文件可保存（需 --dataset_type prefix_cache 且 repeat_rate>0）")
+        else:
+            save_dataset_path = os.path.abspath(save_dataset_path)
+            save_dir = os.path.dirname(save_dataset_path)
+            if save_dir:
+                os.makedirs(save_dir, exist_ok=True)
+            shutil.copy2(src_file_prefix, save_dataset_path)
+            logging.info(f"[保存] 前缀数据集已保存至: {save_dataset_path}")
+
     # 执行命令    
     if dataset_type == "prefix_cache":
         # 前缀数据集测试
@@ -316,23 +433,27 @@ if __name__ == '__main__':
             else:
                 pod_info = POD_INFO
             logging.info(f"pod_info: {pod_info}")
-            
-            logging.info(f"[开始] 前缀数据集测试")
-            modify_aisbench_api(str(dp),"1")
-            dst_file = generate_test_dataset(src_file_prefix, dst_dir)
 
-            # 命中率计算
-            query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
+            if src_file_prefix:
+                logging.info(f"[开始] 前缀数据集测试")
+                modify_aisbench_api(str(dp),"1")
+                dst_file = generate_test_dataset(src_file_prefix, dst_dir)
 
-            os. system(ais_bench_cmd)
-            logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
+                # 命中率计算
+                query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
 
-            query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
-            cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external,query_tokens_new,
-                                query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
-            
-            # 保存前缀测试结果
-            save_result(request_rate, npu_num)
+                os.system(ais_bench_cmd)
+                logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
+
+                query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
+                cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external,query_tokens_new,
+                                    query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
+
+                # 保存前缀测试结果
+                save_result(request_rate, npu_num)
+            else:
+                logging.info(f"[跳过] 前缀数据集测试（当前仅加载全量数据集文件，无前缀文件）")
+
             logging.info(f"[开始] 全量数据集测试")
             # 命中率计算
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
@@ -340,7 +461,7 @@ if __name__ == '__main__':
             modify_aisbench_api(concurrency,str(output_len))
             dst_file = generate_test_dataset(src_file_data, dst_dir)
             # 执行测试命令
-            os. system(ais_bench_cmd)
+            os.system(ais_bench_cmd)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
             
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -351,7 +472,7 @@ if __name__ == '__main__':
             logging.info(f"[开始] 全量数据集测试")
             modify_aisbench_api(concurrency,str(output_len))
             dst_file = generate_test_dataset(src_file_data, dst_dir)
-            os. system(ais_bench_cmd)
+            os.system(ais_bench_cmd)
             logging.info(f"[完成] 全量数据集测试完成")
 
     else:
